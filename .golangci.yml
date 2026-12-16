@@ -1,0 +1,43 @@
+version: "2"
+
+run:
+  timeout: 5m
+
+linters:
+  default: standard
+  enable:
+    - bodyclose
+    - errorlint
+    - gosec
+    - misspell
+    - noctx
+    - unconvert
+    - depguard
+  settings:
+    depguard:
+      rules:
+        # Architecture rule: domain packages stay free of presentation and
+        # infrastructure dependencies (docs/architecture.md section 4.3).
+        domain-purity:
+          files:
+            - "**/internal/domain/**"
+          deny:
+            - pkg: github.com/spf13/cobra
+              desc: domain must not depend on the CLI
+            - pkg: github.com/spf13/viper
+              desc: domain must not depend on config loading
+            - pkg: github.com/charmbracelet
+              desc: domain must not depend on the TUI
+            - pkg: github.com/TheDEV111/API-box/internal/storage
+              desc: domain must not depend on storage
+            - pkg: github.com/TheDEV111/API-box/internal/transport
+              desc: domain must not depend on transport
+            - pkg: github.com/TheDEV111/API-box/internal/cli
+              desc: domain must not depend on the CLI
+            - pkg: github.com/TheDEV111/API-box/ui
+              desc: domain must not depend on the TUI
+
+formatters:
+  enable:
+    - gofmt
+    - goimports

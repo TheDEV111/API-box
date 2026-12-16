@@ -1,0 +1,21 @@
+# Build output
+/bin/
+/dist/
+*.exe
+*.test
+coverage.out
+*.prof
+
+# Local state
+*.db
+*.db-wal
+*.db-shm
+.env
+.env.*
+/reports/
+
+# Editors / OS
+.idea/
+.vscode/
+*.swp
+.DS_Store
