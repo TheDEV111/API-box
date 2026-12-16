@@ -3,6 +3,7 @@
 > Design, execute, inspect, test, and measure APIs from one local developer workspace.
 
 [![CI](https://github.com/TheDEV111/API-box/actions/workflows/ci.yml/badge.svg)](https://github.com/TheDEV111/API-box/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 APIBox is a **local-first, terminal-native API development toolkit** written in Go. It brings HTTP request execution, collections, environments, authentication, automated assertions, request chaining, workflows, OpenAPI/Postman interoperability, diagnostics and bounded performance testing into a single native executable. You don't need an account, a hosted service or a remote database.
 
@@ -127,3 +128,7 @@ CI runs formatting, vet, golangci-lint, tests on Linux, macOS and Windows, the r
 | 4 | OpenAPI, Postman, diagnostics | Interoperable toolkit |
 | 5 | Performance engine, extensions, hardening | Release candidate |
 | 6 | Stabilisation, docs, packaging | **v1.0** |
+
+## License
+
+APIBox is released under the [MIT License](LICENSE).
