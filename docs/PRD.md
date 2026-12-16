@@ -1,6 +1,6 @@
 # APIBox --- Product Requirements Document
 
-**Version:** 1.0\
+**Version:** 1.1\
 **Status:** Product baseline for implementation\
 **Date:** December 2026\
 **Product type:** Local-first API development, testing, debugging, and
@@ -122,6 +122,11 @@ APIBox must:
 -   Chain requests through extracted response values.
 -   Execute deterministic workflows with dependency and failure
     handling.
+-   Provide one small, fully specified expression language for
+    templates, assertions, extractions, and conditions, with its own
+    lexer, parser, checker, and evaluator.
+-   Run independent workflow steps in parallel through a DAG scheduler
+    that is provably race-free and deterministic.
 -   Import OpenAPI definitions and common Postman collections.
 -   Provide useful request timing and transport diagnostics.
 -   Offer a bounded, controlled HTTP benchmarking mode.
@@ -158,6 +163,10 @@ The release is successful when:
     machine-readable report.
 -   A workflow can extract a value from one response and safely use it
     in a later request.
+-   The expression language passes its published conformance table.
+-   Parallel workflow runs pass under the Go race detector against
+    local test servers and produce identical results across repeated
+    runs with randomized server latency.
 -   OpenAPI and supported Postman collections can be imported with
     validation and clear warnings.
 -   Benchmark execution is bounded and reports latency distributions
@@ -203,6 +212,13 @@ applications.
 
 The product is organized around eight feature areas. Their delivery
 order is defined in `roadmap.md`.
+
+Feature 5, the workflow language and DAG engine, is the technical core
+of APIBox. Collections, environments, request chaining, and automated
+tests are built on top of it: every template, assertion, extraction, and
+condition in the product is evaluated by the same language
+implementation, and every multi-step run is executed by the same
+scheduler.
 
 ### Feature 1 --- HTTP request engine and diagnostics
 
@@ -336,6 +352,11 @@ The default precedence, from lowest to highest, is:
 The product must document this order and test it. A variable may be
 marked secret; secret values must be redacted from display and logs.
 
+Variables are referenced through the APIBox expression language
+(Feature 5). A bare identifier such as `{{ base_url }}` resolves through
+the precedence order above. Explicit namespaces (`env.`, `vars.`,
+`steps.<id>.`) select one scope and bypass precedence.
+
 **History**
 
 History stores execution metadata and, when enabled, selected response
@@ -392,14 +413,23 @@ The test engine validates API behavior through declarative assertions.
 
 **Initial assertion types**
 
--   Status code equals or belongs to a set.
--   Header exists, equals, or matches a pattern.
--   Response duration is below a threshold.
--   Body contains or does not contain text.
--   JSONPath value equals, differs, exists, or has a particular type.
--   Array length comparisons.
--   JSON Schema validation.
--   Response body size thresholds.
+Assertions are boolean expressions in the APIBox expression language
+(Feature 5). The following must be expressible, and each must be covered
+by conformance cases:
+
+-   Status code equals or belongs to a set (`status in [200, 201]`).
+-   Header exists, equals, or matches a pattern
+    (`headers["Content-Type"] matches "^application/json"`).
+-   Response duration is below a threshold (`duration < 500ms`).
+-   Body contains or does not contain text (`text contains "ok"`).
+-   Path value equals, differs, exists, or has a particular type
+    (`body.user.id == 1`, `has(body.user)`,
+    `type(body.user.id) == "number"`).
+-   Array length comparisons (`len(body.items) >= 1`).
+-   JSON Schema validation (`schema_valid(body, "schemas/user.json")`).
+    Schema files are loaded and validated by the loader at check time,
+    not read by the evaluator.
+-   Response body size thresholds (`size < 1mb`).
 
 **Test execution**
 
@@ -419,84 +449,284 @@ The test engine validates API behavior through declarative assertions.
 name: Get user
 request:
   method: GET
-  url: "{{base_url}}/users/1"
+  url: "{{ base_url }}/users/1"
 
 tests:
   - name: Returns success
-    assert:
-      status:
-        equals: 200
+    assert: status == 200
 
   - name: Includes an ID
-    assert:
-      json:
-        path: "$.id"
-        equals: 1
+    assert: body.id == 1
 
   - name: Responds within threshold
-    assert:
-      duration:
-        less_than: 500ms
+    assert: duration < 500ms
 ```
 
 The exact YAML schema must be versioned. Invalid or unsupported
 assertions must fail validation before execution rather than being
 silently ignored.
 
-### Feature 5 --- Request chaining and workflow automation
+### Feature 5 --- Workflow language and DAG engine (core)
 
-Workflows coordinate multiple requests.
+This feature is the technical core of APIBox. It has two parts, each
+built and tested as a standalone component:
 
-**Requirements**
+1.  **The APIBox expression language (AXL):** a small language with a
+    lexer, parser, checker, and evaluator written for APIBox.
+2.  **The DAG scheduler:** the engine that executes workflow steps, in
+    parallel where the dependency graph allows, with retries, failure
+    policies, and cycle detection.
 
--   Execute steps sequentially by default.
--   Extract values from response headers and JSON bodies.
--   Pass extracted values into subsequent requests.
--   Define dependencies between steps.
--   Support conditions and explicit failure policies.
--   Support retry policies with bounded attempts and backoff.
--   Support setup and teardown steps.
--   Allow independent steps to run concurrently only when explicitly
-    configured and dependency-safe.
--   Apply an overall workflow deadline and per-request timeout.
--   Produce a traceable workflow report.
+Collections, environments, request chaining, and automated tests are
+built on top of both.
 
-**Workflow example**
+#### 5.1 The APIBox expression language (AXL)
+
+AXL is one small expression language used everywhere APIBox evaluates a
+dynamic value:
+
+| Use        | Example                                               | Must evaluate to |
+|------------|-------------------------------------------------------|------------------|
+| Template   | `"{{ env.base_url }}/users/{{ steps.register.user_id }}"` | any value, rendered as a string |
+| Assertion  | `status == 200 && len(body.items) > 0`                | bool             |
+| Extraction | `user_id: body.data.id`                               | any value        |
+| Condition  | `when: steps.login.status == 200`                     | bool             |
+
+AXL is deliberately **not** a scripting language. It has no loops, no
+assignment, no user-defined functions, and no access to files, the
+network, the process environment, or a shell. Every expression
+terminates.
+
+**Values and literals**
+
+-   Types: null, bool, number, string, list, map (the JSON data model),
+    plus duration (`500ms`, `2s`, `1m`) and byte size (`512b`, `10kb`,
+    `1mb`).
+-   String literals use double quotes with the escapes `\"`, `\\`, `\n`,
+    `\t`, and `\uXXXX`.
+-   List literals: `[200, 201, 204]`.
+
+**Operators** (lowest to highest precedence)
+
+| Level | Operators                                  |
+|-------|--------------------------------------------|
+| 1     | `\|\|`                                     |
+| 2     | `&&`                                       |
+| 3     | `==` `!=`                                  |
+| 4     | `<` `<=` `>` `>=` `in` `contains` `matches` |
+| 5     | `+` `-`                                    |
+| 6     | `*` `/` `%`                                |
+| 7     | unary `!` `-`                              |
+| 8     | member `.name`, index `[expr]`, call `f(...)` |
+
+`&&` and `||` short-circuit. `matches` takes an RE2 regular expression,
+which runs in linear time.
+
+**Paths**
+
+-   Response data is reached through paths such as `body.items[0].id`
+    and `headers["X-Request-Id"]`. APIBox uses its own path syntax
+    instead of JSONPath.
+-   A missing key or out-of-range index is an evaluation error. It can be
+    guarded with `has(body.user)` or `default(body.user.name, "")`.
+-   Header lookup is case-insensitive.
+
+**Built-in functions**
+
+A fixed allow-list: `len`, `has`, `default`, `type`, `lower`, `upper`,
+`trim`, `string`, `number`, `uuid`, `now`, and `schema_valid`. Unknown
+functions and wrong argument counts are check-time errors.
+
+**Templates**
+
+-   Text outside `{{ }}` is literal. `\{{` produces a literal `{{`.
+-   Rendering: strings as-is; numbers in shortest exact form; `true`,
+    `false`, and `null` in lowercase; lists and maps as compact JSON.
+-   In YAML, a value that begins with `{{` must be quoted. The loader
+    detects the unquoted case and reports it with a fix suggestion.
+
+**Type and number rules**
+
+-   No implicit conversion between strings and numbers. `"1" == 1` is
+    `false`; `"1" < 1` and `"a" + 1` are errors.
+-   `1 == 1.0` is `true`.
+-   JSON numbers are decoded without loss. Integers outside ±2^53, such
+    as large IDs, are preserved exactly when extracted, compared, and
+    rendered into templates.
+
+**Errors, determinism, and limits**
+
+-   Every lexer, parser, checker, and evaluation error reports the
+    source file, line, and column.
+-   Checking happens before any request is sent. It rejects syntax
+    errors, unknown functions, wrong argument counts, references to
+    unknown steps, references to steps that are not ancestors of the
+    current step, and conditions or assertions that cannot produce a
+    bool.
+-   `uuid()` and `now()` are evaluated once per step and return the same
+    value for every use within that step.
+-   Expression length and nesting depth are bounded. The default
+    nesting limit is 64.
+
+**Secrets**
+
+Values read from a secret variable carry a sensitivity flag through
+evaluation. Any result derived from a secret, including a template
+rendered with one, is redacted in output, logs, history, and reports.
+
+#### 5.2 Workflow definition
 
 ``` yaml
 version: 1
 name: User lifecycle
+concurrency: 4        # default 1: steps run one at a time
+deadline: 60s
+on_failure: stop      # stop | continue
 
 steps:
   - id: register
     request:
       method: POST
-      url: "{{base_url}}/users"
+      url: "{{ env.base_url }}/users"
       body:
         json:
-          email: "apibox-test@example.com"
+          email: "apibox-{{ uuid() }}@example.com"
+    assert:
+      - status == 201
     extract:
-      user_id: "$.id"
+      user_id: body.id
+
+  - id: login
+    request:
+      ref: auth/login          # a saved collection request
+    extract:
+      token: body.access_token
 
   - id: fetch
-    depends_on: [register]
+    depends_on: [register, login]
+    when: steps.login.status == 200
     request:
       method: GET
-      url: "{{base_url}}/users/{{user_id}}"
+      url: "{{ env.base_url }}/users/{{ steps.register.user_id }}"
+      headers:
+        Authorization: "Bearer {{ steps.login.token }}"
+    retry:
+      attempts: 3
+      backoff: 200ms
+      on: [transport_error, status_5xx]
     assert:
-      status:
-        equals: 200
+      - status == 200
+      - body.id == steps.register.user_id
 ```
+
+In this example, `register` and `login` have no dependencies and run in
+parallel. `fetch` waits for both.
+
+#### 5.3 DAG scheduler requirements
+
+**Validation before execution**
+
+-   Step IDs are unique.
+-   Every `depends_on` entry names an existing step.
+-   The graph has no cycles. A cycle is reported as its full path, for
+    example `a → b → c → a`.
+-   Every expression passes the AXL checker against the graph.
+-   Step count and concurrency are within configured limits. The
+    defaults are 500 steps and a concurrency cap of 64.
+
+**Execution**
+
+-   Steps whose dependencies have finished are run by a bounded worker
+    pool, up to `concurrency` at a time.
+-   The default concurrency is 1, so parallelism is always opt-in.
+-   Step states: pending, running, passed, failed, skipped, cancelled.
+-   A step whose `when` condition is false is skipped. Steps that depend
+    on a skipped step are also skipped.
+
+**Data flow isolation**
+
+-   A step writes only to its own namespace, `steps.<id>.*`.
+-   A step reads an immutable snapshot that contains only the outputs of
+    its ancestors.
+-   Referencing a step that is not an ancestor is a validation error.
+
+Together these rules make results independent of scheduling order. A
+parallel run produces the same values as a sequential one.
 
 **Failure policies**
 
--   `stop`: stop scheduling new steps after a failure.
--   `continue`: continue independent steps and report failures.
--   `retry`: retry the failed step according to its configured policy.
+-   `stop` (default): cancel in-flight steps through their context, start
+    no new steps, and mark the remaining steps cancelled.
+-   `continue`: let independent branches finish. Descendants of a failed
+    step are skipped, and the report gives the reason.
 
-Retries must be conservative. APIBox must not automatically retry
-non-idempotent requests unless the user explicitly configures that
-behavior.
+**Retries**
+
+-   Retries are configured per step, with a bounded number of attempts,
+    exponential backoff with jitter, and a list of eligible failure
+    classes (`transport_error`, `timeout`, `status_5xx`, `status_429`).
+-   Non-idempotent methods (POST, PATCH) are never retried unless the
+    step sets `retry.non_idempotent: true`.
+-   Every attempt is recorded in the report.
+
+**Deadlines and reporting**
+
+-   A workflow-level deadline and a per-step timeout are both enforced
+    through `context.Context`.
+-   The workflow report includes each step's status, attempts, timings,
+    extracted values (redacted where sensitive), and skip or
+    cancellation reasons, linked by execution ID.
+
+#### 5.4 Conformance and verification
+
+**Conformance table**
+
+-   The language is specified by a table of cases in
+    `internal/lang/testdata/conformance/`.
+-   Each case has an ID, an input (an expression or template), a context
+    (JSON), and either the expected value or the expected error (kind,
+    line, and column).
+-   A single table-driven Go test runs every case.
+-   The same table is rendered into the language reference
+    documentation, so the specification and the tests cannot drift
+    apart.
+-   Every language construct has both passing and error cases.
+
+**Fuzzing**
+
+-   The lexer and parser have Go fuzz targets.
+-   Required properties: no input causes a panic, and printing a parsed
+    tree and parsing it again produces the same tree.
+
+**Concurrency verification**
+
+Scheduler tests run against local `httptest` servers with injected
+latency and failures, under `go test -race`. They prove that:
+
+-   peak concurrency never exceeds the configured limit
+-   no step starts before its dependencies finish
+-   retry counts are exact
+-   non-idempotent requests are not retried by default
+-   `stop` cancels in-flight requests
+-   `continue` skips only the descendants of a failed step
+-   deadlines are enforced
+-   results are identical across at least 100 runs with randomized
+    server latency
+
+**Acceptance criteria**
+
+-   Every documented language construct has passing conformance cases,
+    for both success and errors.
+-   Invalid expressions, unknown dependencies, and cycles are rejected
+    before any request is sent, with a line and column or the cycle
+    path.
+-   Parallel workflow tests pass under `go test -race`.
+-   Workflow results and reports are identical across repeated runs
+    with randomized latency.
+-   Retries are bounded, and non-idempotent requests are not retried by
+    default.
+-   Under `stop`, in-flight requests are cancelled and no new step
+    starts after the first failure.
 
 ### Feature 6 --- Performance testing
 
@@ -881,6 +1111,21 @@ Cover complete user journeys:
 10. Generate a report.
 11. Export collection.
 
+### Language conformance tests
+
+The AXL conformance table (Feature 5.4) is the normative specification
+of the language. It covers every construct with both success and error
+cases, and it runs on every CI build. The lexer and parser are also
+fuzzed.
+
+### Concurrency tests
+
+The DAG scheduler is verified against local `httptest` servers under
+`go test -race`. The tests check concurrency limits, dependency
+ordering, retry behavior, failure policies, cancellation, deadlines,
+and that results are the same across repeated runs with randomized
+latency (Feature 5.4).
+
 ### Quality gates
 
 -   `gofmt` and formatting checks.
@@ -892,6 +1137,8 @@ Cover complete user journeys:
 -   Cross-platform build checks.
 -   Dependency vulnerability review.
 -   Secret-redaction tests.
+-   AXL conformance table passes in full.
+-   Scheduler concurrency suite passes under the race detector.
 -   Documentation checks for public commands.
 
 Core packages should aim for at least 85% meaningful test coverage, but
@@ -910,6 +1157,10 @@ APIBox v1.0 is ready when:
 -   Authentication secrets are protected and redacted.
 -   Automated assertions and reports work.
 -   Request chaining and workflow failure policies work.
+-   The AXL conformance table passes, and the language reference is
+    generated from it.
+-   Parallel workflow runs are race-free and deterministic under the
+    concurrency test suite.
 -   OpenAPI and supported Postman imports validate and report
     unsupported features.
 -   Performance tests use bounded concurrency and report defined
@@ -955,6 +1206,16 @@ APIBox v1.0 is ready when:
                                       transactions, WAL where appropriate
 
   Cross-platform behavior differs     CI build and test matrix
+
+  Expression language grows into a    Grammar frozen by ADR 0011; no
+  scripting language                  loops, assignment, or user-defined
+                                      functions
+
+  Parallel steps produce              Ancestor-only data flow, immutable
+  order-dependent results             snapshots, race and repeat-run tests
+
+  Language semantics are ambiguous    Conformance table is the normative
+                                      specification
   -----------------------------------------------------------------------
 
 ## 14. Open product decisions
@@ -963,12 +1224,14 @@ The following details should be resolved during implementation planning,
 not guessed silently:
 
 -   Exact OpenAPI parser and supported 3.x versions.
--   Exact JSONPath and JSON Schema implementation.
+-   Exact JSON Schema implementation. (Path access is resolved: AXL uses
+    its own path syntax instead of JSONPath. See Feature 5.)
 -   Secure credential fallback on headless Linux systems.
 -   Whether collection files are authoritative or synchronized
     bidirectionally with SQLite.
 -   Exact YAML schema versioning and migration policy.
--   Whether a future scripting runtime is needed.
+-   Whether a future scripting runtime is needed. AXL itself stays a
+    non-Turing-complete expression language.
 -   Whether benchmark output should include histogram export.
 -   Exact plugin protocol and permission model.
 

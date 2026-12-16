@@ -21,13 +21,41 @@ API work tends to be spread across separate tools: one client to send requests, 
 | **TUI** | Keyboard-driven terminal workspace for browsing collections, editing requests and inspecting responses and test results |
 | **YAML definitions** | Portable, versioned, reviewable collections, environments and workflows that you can commit to git |
 
+## Core: the AXL language and DAG engine
+
+At the heart of APIBox are two components built from scratch:
+
+- **AXL (APIBox expression language).** One small language, with its own lexer, Pratt parser, static checker and evaluator. It powers every `{{ }}` template, assertion, extraction and condition. It is expression-only: no loops, no assignment and no I/O. Its numbers are lossless, and secrets stay marked through every operation that uses them, so derived values are redacted too.
+- **DAG scheduler.** Runs workflow steps in parallel with bounded workers, retries with backoff, `stop` and `continue` failure policies, and deadlines. Cycles and bad references are rejected before any request is sent. Each step reads only its ancestors' outputs, so parallel runs are deterministic.
+
+Collections, environments and request chaining are built on these two components. They're verified by a **conformance table**, which is the language spec, and by a **race-clean parallel test suite** that runs against local servers.
+
+```yaml
+steps:
+  - id: register
+    request: { method: POST, url: "{{ env.base_url }}/users" }
+    assert: [ "status == 201" ]
+    extract: { user_id: body.id }
+  - id: login
+    request: { ref: auth/login }
+    extract: { token: body.access_token }
+  - id: fetch                      # runs after both parallel steps
+    depends_on: [register, login]
+    request:
+      method: GET
+      url: "{{ env.base_url }}/users/{{ steps.register.user_id }}"
+      headers: { Authorization: "Bearer {{ steps.login.token }}" }
+    retry: { attempts: 3, backoff: 200ms, on: [transport_error, status_5xx] }
+    assert: [ "status == 200", "body.id == steps.register.user_id" ]
+```
+
 ## Capability areas
 
 1. **HTTP engine and diagnostics:** all common methods and body types, HTTP/1.1 and HTTP/2, redirect policy, proxies, custom CAs, streaming with body limits, and `httptrace` timing (DNS, connect, TLS, TTFB).
 2. **Workspaces, collections, environments and history:** nested folders, deterministic variable precedence, searchable history that excludes secrets by default.
 3. **Authentication:** Basic, Bearer, API key, OAuth 2.0 (PKCE and client credentials) and JWT inspection, with OS-backed credential storage.
-4. **Automated testing:** declarative assertions (status, headers, duration, body, JSONPath, JSON Schema) with human, JSON and JUnit XML reports.
-5. **Request chaining and workflows:** a dependency graph of steps, value extraction, conditions, bounded retries and explicit failure policies.
+4. **Automated testing:** assertions written as AXL expressions (status, headers, duration, body paths, JSON Schema) with human, JSON and JUnit XML reports.
+5. **Workflow language and DAG engine (core):** the AXL language plus a parallel scheduler with value extraction, conditions, bounded retries, failure policies and cycle detection.
 6. **Performance testing:** a bounded worker pool, rate control, warm-up, and P50/P90/P95/P99 latency.
 7. **Specifications and interoperability:** OpenAPI 3.x import and validation, Postman collection import, and native export.
 8. **TUI, observability and extensibility:** structured logs, execution IDs and versioned extension interfaces.
@@ -49,14 +77,12 @@ apibox bench https://localhost:8080/health --requests 500
 name: Get user
 request:
   method: GET
-  url: "{{base_url}}/users/1"
+  url: "{{ base_url }}/users/1"
 tests:
   - name: Returns success
-    assert:
-      status: { equals: 200 }
+    assert: status == 200
   - name: Responds within threshold
-    assert:
-      duration: { less_than: 500ms }
+    assert: duration < 500ms
 ```
 
 ## Principles
@@ -82,6 +108,8 @@ cmd/apibox/            entry point
 internal/cli/          Cobra command tree (presentation)
 internal/app/          use-case services: request, collection, environment, testing, workflow, benchmark, spec
 internal/domain/       entities, invariants, domain errors (no infra or UI imports; enforced by depguard)
+internal/lang/         AXL: lexer, parser, checker, evaluator, plus the conformance table in testdata/
+internal/dag/          graph validation, cycle detection, parallel scheduler
 internal/transport/    the single HTTP transport subsystem
 internal/storage/      sqlite (migrations, SQLC queries) and filesystem (YAML)
 internal/security/     credentials and central redaction
@@ -94,7 +122,7 @@ tests/                 integration and e2e suites
 docs/                  PRD, architecture, roadmap, ADRs
 ```
 
-**Stack:** Go · Cobra · Bubble Tea and Lip Gloss · SQLite and SQLC · Viper (typed config) · `net/http` and `httptrace` · Zerolog · GitHub Actions
+**Stack:** Go · hand-written AXL language and DAG scheduler · Cobra · Bubble Tea and Lip Gloss · SQLite and SQLC · Viper (typed config) · `net/http` and `httptrace` · Zerolog · GitHub Actions
 
 ## Development
 
@@ -115,7 +143,7 @@ CI runs formatting, vet, golangci-lint, tests on Linux, macOS and Windows, the r
 
 - [Product Requirements (PRD)](docs/PRD.md)
 - [Architecture and technical design](docs/architecture.md)
-- [Roadmap](docs/roadmap.md): six phases over about 12 weeks to v1.0
+- [Roadmap](docs/roadmap.md): seven phases over about 15 weeks to v1.0
 - [Architecture Decision Records](docs/adr/)
 
 ## Roadmap at a glance
@@ -123,11 +151,12 @@ CI runs formatting, vet, golangci-lint, tests on Linux, macOS and Windows, the r
 | Phase | Focus | Exit deliverable |
 |-------|-------|------------------|
 | 1 | Foundation and HTTP engine | Functional HTTP CLI |
-| 2 | Workspaces, collections, environments, auth, initial TUI | Local API workspace |
-| 3 | Automated testing and workflows | Test and workflow runner |
-| 4 | OpenAPI, Postman, diagnostics | Interoperable toolkit |
-| 5 | Performance engine, extensions, hardening | Release candidate |
-| 6 | Stabilisation, docs, packaging | **v1.0** |
+| 2 | **AXL language and DAG engine** | Conformance-tested language, race-clean parallel scheduler |
+| 3 | Workspaces, collections, environments, auth, initial TUI | Local API workspace on AXL |
+| 4 | Automated testing and workflow integration | Test and workflow runner |
+| 5 | OpenAPI, Postman, diagnostics | Interoperable toolkit |
+| 6 | Performance engine, extensions, hardening | Release candidate |
+| 7 | Stabilisation, docs, packaging | **v1.0** |
 
 ## License
 

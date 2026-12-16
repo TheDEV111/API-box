@@ -1,6 +1,6 @@
 # APIBox --- Architecture and Technical Design
 
-**Version:** 1.0\
+**Version:** 1.1\
 **Status:** Proposed engineering architecture\
 **Primary language:** Go\
 **Deployment model:** Local native executable\
@@ -14,6 +14,11 @@ APIBox is a local-first, modular monolith written in Go. It exposes a
 CLI and an interactive TUI over shared application services. Its core
 HTTP engine, test runner, workflow engine, persistence layer, and
 security services are independent of terminal presentation.
+
+Its technical core is a purpose-built expression language (AXL, section
+9) and a DAG scheduler (section 12). Templates, assertions,
+extractions, conditions, collections, environments, and request
+chaining are all built on these two components.
 
 The architecture is designed around five principles:
 
@@ -76,6 +81,16 @@ The architecture is designed around five principles:
 
   Tests                   `testing`, `httptest`   Native unit and HTTP
                                                   integration tests
+
+  Expression language     Hand-written lexer,     No parser dependency;
+                          Pratt parser, checker,  exact errors, safety
+                          tree-walking evaluator  limits, and secret
+                                                  tracking under our
+                                                  control
+
+  Workflow scheduling     In-house DAG scheduler  Deterministic,
+                          (single coordinator,    race-free parallel
+                          bounded workers)        execution
 
   Build automation        Make                    Repeatable developer
                                                   tasks
@@ -225,6 +240,20 @@ Responsibilities:
 -   Load configuration.
 -   Produce structured logs.
 
+### 4.5 Core engines
+
+Packages:
+
+-   `internal/lang`: the AXL lexer, parser, checker, evaluator, and
+    built-ins.
+-   `internal/dag`: graph validation, cycle detection, and the parallel
+    scheduler.
+
+These are leaf packages. They depend only on the Go standard library
+(and `internal/dag` on `internal/lang`). They do no I/O, and they are
+consumed by the application layer. A lint rule enforces that they
+never import presentation, storage, transport, or application packages.
+
 ## 5. Package and repository layout
 
 ``` text
@@ -255,6 +284,10 @@ apibox/
 │   │   ├── response/
 │   │   ├── testing/
 │   │   └── workflow/
+│   ├── lang/
+│   │   └── testdata/
+│   │       └── conformance/
+│   ├── dag/
 │   ├── transport/
 │   │   └── http/
 │   ├── storage/
@@ -531,27 +564,100 @@ Some events may not occur for reused connections or may overlap. The UI
 must not imply that all phases are always available or strictly
 additive.
 
-## 9. Variable resolution and templating
+## 9. Expression language (AXL) and variable resolution
 
-Create a dedicated variable resolver.
+The APIBox expression language (AXL) is implemented in `internal/lang`.
+It evaluates every template, assertion, extraction, and condition in
+the product. Its behaviour is specified in PRD Feature 5.1, and the
+conformance table is the normative reference.
 
-Responsibilities:
+### 9.1 Pipeline
 
-1.  Parse variable references.
-2.  Resolve scopes in documented precedence order.
-3.  Resolve secret references through the credential provider.
-4.  Resolve supported built-in dynamic values.
-5.  Detect missing variables.
-6.  Detect circular references if nested interpolation is supported.
-7.  Track whether a resolved value is sensitive.
-8.  Return a resolved value plus metadata for redaction.
+``` text
+source ──► Lexer ──► tokens ──► Parser ──► AST ──► Checker ──► checked program ──► Evaluator ──► Value
+                                                       ▲                                ▲
+                                           static scope info              immutable Scope snapshot
+                                      (graph ancestors, built-ins)       (env, vars, steps.<id>.*)
+```
 
-The resolver should be deterministic for a given input context. Dynamic
-values should be generated once per defined evaluation scope, not
-unpredictably every time a string is rendered.
+Each stage is a pure function of its inputs. None of them performs I/O.
 
-Never use arbitrary Go template execution for untrusted workspace files.
-Define a constrained interpolation syntax.
+### 9.2 Lexer
+
+-   The lexer is hand-written and has two modes. *Template mode* scans
+    literal text until `{{`. *Expression mode* scans tokens until `}}`.
+    A plain expression, such as an assertion, starts in expression
+    mode.
+-   Tokens: identifiers, keywords (`true`, `false`, `null`, `in`,
+    `contains`, `matches`), numbers (kept as the original text, so
+    precision is never lost), strings, durations, byte sizes,
+    operators, and delimiters.
+-   Every token records its file, line, and column (1-based, counted in
+    runes) for error reporting.
+
+### 9.3 Parser
+
+-   A Pratt parser (top-down operator precedence) implements the
+    precedence table in PRD Feature 5.1.
+-   AST nodes: `Literal`, `ListLit`, `Ident`, `Member`, `Index`, `Call`,
+    `Unary`, `Binary`, `Template` (a sequence of text and expression
+    parts).
+-   The parser recovers at `}}` boundaries, so one template can report
+    several errors.
+-   A printer turns an AST back into canonical source. Fuzz tests use it
+    to check that printing and re-parsing produce the same tree.
+
+### 9.4 Checker
+
+The checker runs at load time, before any request is sent. It:
+
+-   resolves identifiers against the declared scopes, and
+    `steps.<id>` references against the workflow graph
+-   rejects references to steps that are not ancestors of the current
+    step, which is what makes parallel execution deterministic (section
+    12)
+-   validates built-in function names and argument counts
+-   infers types where possible, rejecting a condition or assertion
+    that cannot be a bool, or a literal operation on mismatched types
+-   enforces expression length and nesting-depth limits
+
+### 9.5 Evaluator
+
+-   A tree-walking evaluator over a small value model:
+
+    ``` go
+    type Value struct {
+        Kind      Kind  // Null, Bool, Number, String, List, Map, Duration, Size
+        // payload fields per kind; numbers keep the exact decimal text
+        Sensitive bool  // set if any input to this value was secret
+    }
+    ```
+
+-   The `Sensitive` flag propagates through every operator and
+    built-in. Redaction (section 16.2) uses it to decide what to hide.
+-   Lookups go through a read-only `Scope` interface. The evaluator never
+    mutates a scope.
+-   Built-ins are registered in an internal, fixed table. `uuid()` and
+    `now()` read from a per-scope memo, so they are stable within a
+    step.
+-   Errors are typed (`lang.Error{Kind, Pos, Msg}`). They are returned,
+    never panicked.
+
+### 9.6 Variable resolution
+
+A bare identifier resolves through a chain of scopes in the PRD's
+precedence order: built-in, global, collection, environment, request,
+runtime. Namespaced identifiers select one scope directly:
+
+-   `env.x` for an environment variable
+-   `vars.x` for a request or collection variable
+-   `steps.<id>.x` for a value extracted by step `<id>`
+
+Secret references are resolved through the credential provider when the
+scope is built, and they are marked `Sensitive`.
+
+Never use Go's `text/template` for workspace files. AXL is the only
+interpolation mechanism.
 
 ## 10. Authentication architecture
 
@@ -584,49 +690,113 @@ Pipeline:
 1.  Validate test definition.
 2.  Execute the request through `RequestExecutor`.
 3.  Build a safe evaluation context.
-4.  Evaluate assertions.
+4.  Evaluate the assertions, which are AXL boolean expressions checked
+    at load time.
 5.  Redact expected/actual values where sensitive.
 6.  Aggregate results.
 7.  Serialize reports.
 
-Assertions should be registered through an internal registry. This
-creates an extension point without requiring third-party plugins in the
-first release.
+Assertion capabilities come from AXL operators and the built-in
+function table. The built-in table is the internal extension point for
+new assertion types; adding one does not require third-party plugins.
 
 An assertion should return a structured result rather than panic or
 print directly.
 
-## 12. Workflow engine architecture
+## 12. Workflow engine and DAG scheduler
 
-Represent a workflow as a directed graph of steps.
+The scheduler is implemented in `internal/dag`. It knows nothing about
+HTTP. It runs a validated graph of steps through a `StepRunner`
+supplied by `internal/app/workflow`, which builds and executes the
+requests.
 
-Each step may contain:
+### 12.1 Model
 
--   Stable ID.
--   Request reference or inline request.
--   Dependencies.
--   Extraction rules.
--   Assertions.
--   Conditions.
--   Retry policy.
--   Timeout.
--   Failure policy.
+``` go
+type Step struct {
+    ID        string
+    DependsOn []string
+    When      *lang.Program  // optional condition
+    Retry     RetryPolicy
+    Timeout   time.Duration
+}
 
-Execution process:
+type StepRunner interface {
+    // Run executes one attempt. scope holds only the outputs of the
+    // step's ancestors and must not be mutated.
+    Run(ctx context.Context, step Step, scope lang.Scope) (Outcome, error)
+}
 
-1.  Parse and validate the workflow.
-2.  Build a dependency graph.
-3.  Detect unknown dependencies and cycles.
-4.  Identify ready steps.
-5.  Execute sequentially by default.
-6.  Execute independent steps concurrently only when configured.
-7.  Publish extracted values into the workflow runtime context.
-8.  Apply failure and retry policies.
-9.  Stop scheduling when cancellation or workflow policy requires it.
-10. Produce a complete execution report.
+type Outcome struct {
+    Status   StepStatus       // passed, failed
+    Outputs  map[string]lang.Value
+    Failure  FailureClass     // transport_error, timeout, status_5xx, ...
+    Attempts []AttemptRecord
+}
+```
 
-Retries must not be applied blindly to non-idempotent requests. A retry
-policy must specify eligible failures and maximum attempts.
+### 12.2 Validation
+
+1.  Check that IDs are unique and that every dependency exists.
+2.  Run Kahn's algorithm to produce a topological order. If nodes
+    remain, run a DFS over them to extract and report one concrete
+    cycle path.
+3.  Compute each step's ancestor set (a transitive closure, stored as
+    bitsets).
+4.  Run the AXL checker on every expression, with the step's ancestor
+    set as the visible `steps.*` namespace.
+5.  Enforce the step-count and concurrency limits.
+
+All of this completes before the first request is sent.
+
+### 12.3 Execution: single-coordinator design
+
+``` text
+                 ┌──────────── results chan ◄────────────┐
+                 ▼                                        │
+  Coordinator goroutine ── ready steps ──► worker pool (N = concurrency)
+  (owns ALL mutable state:                  each worker: build snapshot →
+   status, in-degree counts,                Run() with retries → send Outcome
+   outputs, ready queue)
+```
+
+-   **One goroutine owns all scheduler state.** Workers receive
+    immutable inputs (the step and its snapshot) and send results back
+    over a channel. Workers share no mutable state with each other or
+    with the coordinator, so the design is race-free by construction.
+    The race detector verifies it.
+-   **Ready queue:** a step becomes ready when the remaining-dependency
+    count for it reaches zero. Ties are broken by declaration order, so
+    dispatch is reproducible.
+-   **Snapshots:** before a step is dispatched, the coordinator copies
+    the outputs of its ancestors into a fresh read-only scope. Step
+    outputs are immutable once recorded.
+-   **Conditions:** `when` is evaluated by the coordinator against the
+    snapshot. If it is false, the step and its descendants are marked
+    skipped.
+-   **Retries** run inside the worker. Backoff sleeps use `select` on
+    the timer and `ctx.Done()`, so cancellation interrupts them. The
+    worker checks idempotency and failure-class eligibility before each
+    retry.
+-   **Failure policies:**
+    -   `stop` cancels the run context, which aborts in-flight requests.
+        The coordinator then stops dispatching, waits for workers to
+        drain, and marks the remaining steps cancelled.
+    -   `continue` marks the descendants of the failed step skipped,
+        using the precomputed ancestor sets, and keeps dispatching.
+-   **Deadlines:** the run context carries the workflow deadline. Each
+    attempt gets a child context with the step timeout.
+-   **Shutdown:** the coordinator returns only after every worker has
+    exited. No goroutine outlives `Run`, and tests check this with a
+    goroutine-leak check.
+
+### 12.4 Verification hooks
+
+The scheduler accepts an optional observer that records dispatch,
+start, finish, and retry events with monotonic timestamps. The
+concurrency test suite uses it to prove the PRD 5.4 properties: peak
+concurrency, ordering, retry counts, cancellation, and identical
+results across 100+ runs with randomized `httptest` latency.
 
 ## 13. Performance engine architecture
 
@@ -897,6 +1067,9 @@ Initial ADRs:
 8.  Internal interfaces before external plugin execution.
 9.  Bounded worker pool for performance testing.
 10. Explicit file/database synchronization model.
+11. Purpose-built expression language (AXL) instead of Go templates or
+    an embedded third-party expression engine.
+12. Single-coordinator DAG scheduler with ancestor-only data flow.
 
 Each ADR should contain context, decision, alternatives, consequences,
 and status.
@@ -917,6 +1090,14 @@ and status.
 -   [ ] YAML schemas are versioned and validated.
 -   [ ] Plugin execution is not implicitly trusted.
 -   [ ] Cross-platform builds are checked in CI.
+-   [ ] `internal/lang` and `internal/dag` import no presentation,
+    storage, transport, or application packages.
+-   [ ] The AXL conformance table covers every construct, with success
+    and error cases.
+-   [ ] Scheduler state is owned by one goroutine, and the concurrency
+    suite passes under `-race`.
+-   [ ] Expressions reference only ancestor steps, checked before
+    execution.
 
 ------------------------------------------------------------------------
 

@@ -36,6 +36,26 @@ linters:
               desc: domain must not depend on the CLI
             - pkg: github.com/TheDEV111/API-box/ui
               desc: domain must not depend on the TUI
+        # Core engines are leaf packages (docs/architecture.md section 4.5).
+        core-engines-leaf:
+          files:
+            - "**/internal/lang/**"
+            - "**/internal/dag/**"
+          deny:
+            - pkg: github.com/spf13
+              desc: core engines must not depend on CLI or config libraries
+            - pkg: github.com/charmbracelet
+              desc: core engines must not depend on the TUI
+            - pkg: github.com/TheDEV111/API-box/internal/storage
+              desc: core engines must not depend on storage
+            - pkg: github.com/TheDEV111/API-box/internal/transport
+              desc: core engines must not depend on transport
+            - pkg: github.com/TheDEV111/API-box/internal/cli
+              desc: core engines must not depend on the CLI
+            - pkg: github.com/TheDEV111/API-box/internal/app
+              desc: core engines must not depend on application services
+            - pkg: github.com/TheDEV111/API-box/ui
+              desc: core engines must not depend on the TUI
 
 formatters:
   enable:
