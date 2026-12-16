@@ -1,31 +1,34 @@
-# 0012. Single-coordinator DAG scheduler with ancestor-only data flow
+# 0012. Inferred-dependency DAG with a single-coordinator scheduler
 
 - **Status:** Accepted
 - **Date:** 2026-12-17
 
 ## Context
 
-Workflows must run independent steps in parallel, with bounded concurrency, retries, failure policies, deadlines and cycle detection. Parallelism must not make results depend on timing, and the implementation must pass the Go race detector against real local servers.
+Workflows must run independent steps in parallel, with bounded concurrency, retries, failure policies, deadlines and cycle detection. Authors shouldn't have to hand-maintain dependency lists that can drift from what the steps actually use. Parallelism must not make results depend on timing, and the implementation must pass the Go race detector against real local servers.
 
 ## Decision
 
-Implement the scheduler in the leaf package `internal/dag`:
+Implement the engine in the leaf package `internal/dag`:
 
-- **Validate before running.** Check for unique IDs and unknown dependencies, then run Kahn's topological sort. If it finds a cycle, extract the concrete cycle path with a DFS and report it. Compute each step's ancestor set as a bitset. All of this happens before any request is sent.
-- **One coordinator goroutine owns all mutable state.** That state is step statuses, remaining-dependency counts, recorded outputs and the ready queue. A bounded worker pool receives immutable inputs and returns outcomes over a channel.
-- **Ancestor-only data flow.** A step writes only to `steps.<id>.*` and reads an immutable snapshot of its ancestors' outputs. The AXL checker rejects references to non-ancestor steps. Together these make results independent of scheduling order.
+- **Dependencies are inferred, not declared.** The AXL checker collects every `steps.<id>` reference in a step's templates, assertions, extractions, condition and retry settings. Each reference becomes an edge. An optional `after: [...]` adds ordering-only edges for side effects that carry no data, such as cleanup.
+- **Validate before running.** Check for unique IDs, unknown steps and unknown fields. Run Kahn's topological sort, and if it finds a cycle, extract the concrete cycle path with a DFS. Each edge in the reported path points to the reference that created it. All of this happens before any request is sent.
+- **One coordinator goroutine owns all mutable state.** That state is step statuses, remaining-dependency counts, recorded outputs and the ready queue. A bounded worker pool receives immutable inputs (the step and a snapshot of its ancestors' outputs) and returns outcomes over a channel.
+- **Isolation.** A step writes only to `steps.<id>.*`. Every read creates an edge, so a step can only read outputs that are final before it starts. Results are therefore independent of scheduling order.
 - **Retries run in the worker.** Backoff can be cancelled. POST and PATCH are never retried unless the step opts in.
 - **Failure policies.** `stop` cancels the run context. `continue` skips the descendants of a failed step.
 - **Concurrency is opt-in.** The default concurrency is 1, and a configured cap applies.
 
 ## Alternatives considered
 
-- **A shared variable map protected by a mutex.** It is race-free, but results would still depend on completion order, which is nondeterministic.
+- **Explicit `depends_on` lists.** They are simple, but they drift from the actual data use. A missing entry becomes a race, and an extra entry silently removes parallelism.
+- **A shared variable map protected by a mutex.** It is race-free, but results would depend on completion order.
 - **Spawning a goroutine per ready step.** Concurrency would be unbounded, and the scheduler would be harder to cancel and observe.
-- **A third-party workflow or DAG library.** It would add a dependency, and our extraction scoping and verification hooks would not fit it well.
+- **A third-party DAG library.** It would add a dependency, and it would not fit our inference and verification hooks.
 
 ## Consequences
 
-- Race freedom follows from the design. The `-race` suite confirms it rather than being the only safeguard.
-- The 100-run determinism test is meaningful because the design guarantees determinism.
-- Workflows can't pass data between parallel siblings. Authors must declare a dependency, which is the intended behaviour.
+- The graph follows directly from the program, so missing dependencies can't occur.
+- Race freedom follows from the design. The `-race` suite and the 100-run determinism test confirm it.
+- Ordering without data flow must use `after`.
+- `workflow check --graph` makes the inferred structure visible for review.

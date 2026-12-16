@@ -16,7 +16,8 @@ HTTP engine, test runner, workflow engine, persistence layer, and
 security services are independent of terminal presentation.
 
 Its technical core is a purpose-built expression language (AXL, section
-9) and a DAG scheduler (section 12). Templates, assertions,
+9) and a DAG engine that infers dependencies from step references
+(section 12). Templates, assertions,
 extractions, conditions, collections, environments, and request
 chaining are all built on these two components.
 
@@ -286,7 +287,8 @@ apibox/
 │   │   └── workflow/
 │   ├── lang/
 │   │   └── testdata/
-│   │       └── conformance/
+│   │       ├── expressions/
+│   │       └── parse_errors/
 │   ├── dag/
 │   ├── transport/
 │   │   └── http/
@@ -312,6 +314,7 @@ apibox/
 ├── configs/
 ├── examples/
 ├── tests/
+│   ├── conformance/
 │   ├── integration/
 │   └── e2e/
 ├── scripts/
@@ -569,7 +572,7 @@ additive.
 The APIBox expression language (AXL) is implemented in `internal/lang`.
 It evaluates every template, assertion, extraction, and condition in
 the product. Its behaviour is specified in PRD Feature 5.1, and the
-conformance table is the normative reference.
+conformance tables are the normative reference.
 
 ### 9.1 Pipeline
 
@@ -602,8 +605,15 @@ Each stage is a pure function of its inputs. None of them performs I/O.
 -   AST nodes: `Literal`, `ListLit`, `Ident`, `Member`, `Index`, `Call`,
     `Unary`, `Binary`, `Template` (a sequence of text and expression
     parts).
--   The parser recovers at `}}` boundaries, so one template can report
-    several errors.
+-   **Error recovery:** on a syntax error, the parser records a
+    diagnostic and synchronizes at the next `}}`, closing bracket, or
+    field boundary. One file therefore reports every independent error.
+-   **Diagnostics** carry a severity, code, message, file, line,
+    column, and span, and render with a source excerpt and caret. YAML
+    positions are mapped so that line and column refer to the workflow
+    file.
+-   Golden tests in `internal/lang/testdata/parse_errors/` pin the exact
+    diagnostic text.
 -   A printer turns an AST back into canonical source. Fuzz tests use it
     to check that printing and re-parsing produce the same tree.
 
@@ -611,11 +621,11 @@ Each stage is a pure function of its inputs. None of them performs I/O.
 
 The checker runs at load time, before any request is sent. It:
 
--   resolves identifiers against the declared scopes, and
-    `steps.<id>` references against the workflow graph
--   rejects references to steps that are not ancestors of the current
-    step, which is what makes parallel execution deterministic (section
-    12)
+-   resolves identifiers against the declared scopes and rejects
+    unknown variables
+-   collects every `steps.<id>.<field>` reference, checks that the step
+    and field exist, and returns the references to `internal/dag` as
+    inferred dependency edges (section 12)
 -   validates built-in function names and argument counts
 -   infers types where possible, rejecting a condition or assertion
     that cannot be a bool, or a literal operation on mismatched types
@@ -714,9 +724,10 @@ requests.
 
 ``` go
 type Step struct {
-    ID        string
-    DependsOn []string
-    When      *lang.Program  // optional condition
+    ID      string
+    Uses    []string       // inferred from steps.<id> references by the AXL checker
+    After   []string       // optional ordering-only edges
+    When    *lang.Program  // optional condition
     Retry     RetryPolicy
     Timeout   time.Duration
 }
@@ -735,19 +746,23 @@ type Outcome struct {
 }
 ```
 
-### 12.2 Validation
+### 12.2 Inference and validation
 
-1.  Check that IDs are unique and that every dependency exists.
-2.  Run Kahn's algorithm to produce a topological order. If nodes
-    remain, run a DFS over them to extract and report one concrete
-    cycle path.
-3.  Compute each step's ancestor set (a transitive closure, stored as
-    bitsets).
-4.  Run the AXL checker on every expression, with the step's ancestor
-    set as the visible `steps.*` namespace.
+1.  Run the AXL checker on every expression in every step. It rejects
+    unknown variables, functions, steps, and fields, and it returns each
+    step's `steps.<id>` references.
+2.  Build edges from each step's references (`Uses`) plus its `after`
+    list. Check that IDs are unique.
+3.  Run Kahn's algorithm to produce a topological order. If nodes
+    remain, run a DFS over them to extract one concrete cycle path.
+    Each edge in the path points to the source position of the
+    reference that created it.
+4.  Compute each step's ancestor set (a transitive closure, stored as
+    bitsets). These sets are used for snapshots and skip propagation.
 5.  Enforce the step-count and concurrency limits.
 
 All of this completes before the first request is sent.
+`workflow check --graph` prints the inferred graph.
 
 ### 12.3 Execution: single-coordinator design
 
@@ -1069,7 +1084,7 @@ Initial ADRs:
 10. Explicit file/database synchronization model.
 11. Purpose-built expression language (AXL) instead of Go templates or
     an embedded third-party expression engine.
-12. Single-coordinator DAG scheduler with ancestor-only data flow.
+12. Inferred-dependency DAG with a single-coordinator scheduler.
 
 Each ADR should contain context, decision, alternatives, consequences,
 and status.
@@ -1092,12 +1107,13 @@ and status.
 -   [ ] Cross-platform builds are checked in CI.
 -   [ ] `internal/lang` and `internal/dag` import no presentation,
     storage, transport, or application packages.
--   [ ] The AXL conformance table covers every construct, with success
-    and error cases.
+-   [ ] The workflow conformance table covers every construct, with
+    success and error cases, and golden tests pin parse-error
+    diagnostics.
 -   [ ] Scheduler state is owned by one goroutine, and the concurrency
     suite passes under `-race`.
--   [ ] Expressions reference only ancestor steps, checked before
-    execution.
+-   [ ] Dependencies are inferred from step references. Unknown
+    variables, unknown steps, and cycles are rejected before execution.
 
 ------------------------------------------------------------------------
 

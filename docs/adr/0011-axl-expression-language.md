@@ -15,13 +15,14 @@ Design and implement one small expression language, AXL, with a hand-written lex
 - Values follow the JSON data model, plus durations and byte sizes. Numbers are lossless, and types are never converted implicitly between strings and numbers.
 - AXL uses its own path syntax (`body.items[0].id`) instead of JSONPath.
 - A sensitivity flag propagates from secret inputs to every derived value.
-- A conformance table under `internal/lang/testdata/conformance/` is the normative specification. Every grammar change starts with conformance cases.
+- The parser recovers from errors and reports line and column diagnostics. Golden tests in `internal/lang/testdata/parse_errors/` pin them.
+- A conformance table of workflow programs (`tests/conformance/`) and expression cases (`internal/lang/testdata/expressions/`) are the normative specification. Every grammar change starts with conformance cases.
 - The grammar is frozen for v1. Proposals for loops, assignment or user-defined functions are out of scope.
 
 ## Alternatives considered
 
 - **Go `text/template`.** It is unsafe on untrusted files, its error positions are poor, and it has no static checking or secret tracking.
-- **An embedded engine (CEL, expr-lang).** These are mature and fast, but we would not control the error messages or the sensitivity tracking. They would also add a large dependency, and it would bring no ancestor-scope checking tied to our workflow graph. They would also remove the core engineering work this project is meant to demonstrate.
+- **An embedded engine (CEL, expr-lang).** These are mature and fast, but we would not control the error messages or the sensitivity tracking. They would also add a large dependency, and they would not infer dependencies from our workflow graph. They would also remove the core engineering work this project is meant to demonstrate.
 - **Structured YAML assertions (`status: {equals: 200}`).** They are verbose, they can't express combinations, and templates and conditions would still need a separate mechanism.
 
 ## Consequences

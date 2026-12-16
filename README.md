@@ -25,10 +25,10 @@ API work tends to be spread across separate tools: one client to send requests, 
 
 At the heart of APIBox are two components built from scratch:
 
-- **AXL (APIBox expression language).** One small language, with its own lexer, Pratt parser, static checker and evaluator. It powers every `{{ }}` template, assertion, extraction and condition. It is expression-only: no loops, no assignment and no I/O. Its numbers are lossless, and secrets stay marked through every operation that uses them, so derived values are redacted too.
-- **DAG scheduler.** Runs workflow steps in parallel with bounded workers, retries with backoff, `stop` and `continue` failure policies, and deadlines. Cycles and bad references are rejected before any request is sent. Each step reads only its ancestors' outputs, so parallel runs are deterministic.
+- **AXL (APIBox expression language).** One small language, with its own lexer, Pratt parser (error recovery, line and column diagnostics), static checker and evaluator. It powers every `{{ }}` template, assertion, extraction and condition. It is expression-only: no loops, no assignment and no I/O. Its numbers are lossless, and secrets stay marked through every operation that uses them, so derived values are redacted too.
+- **DAG engine.** Works out the dependency graph from which step uses which step's output, then runs independent steps in parallel with bounded workers, retries with backoff, `stop` and `continue` failure policies, and deadlines. Unknown variables, unknown steps and cycles are rejected before any request is sent. Because every read creates a dependency, parallel runs are deterministic.
 
-Collections, environments and request chaining are built on these two components. They're verified by a **conformance table**, which is the language spec, and by a **race-clean parallel test suite** that runs against local servers.
+Collections, environments and request chaining are built on these two components. They're verified by a **conformance table of workflow programs**, **golden tests for parse errors**, and a **parallel run against local `httptest` servers that passes `go test -race`**.
 
 ```yaml
 steps:
@@ -39,8 +39,7 @@ steps:
   - id: login
     request: { ref: auth/login }
     extract: { token: body.access_token }
-  - id: fetch                      # runs after both parallel steps
-    depends_on: [register, login]
+  - id: fetch    # depends on register and login (inferred from its references)
     request:
       method: GET
       url: "{{ env.base_url }}/users/{{ steps.register.user_id }}"
@@ -108,8 +107,8 @@ cmd/apibox/            entry point
 internal/cli/          Cobra command tree (presentation)
 internal/app/          use-case services: request, collection, environment, testing, workflow, benchmark, spec
 internal/domain/       entities, invariants, domain errors (no infra or UI imports; enforced by depguard)
-internal/lang/         AXL: lexer, parser, checker, evaluator, plus the conformance table in testdata/
-internal/dag/          graph validation, cycle detection, parallel scheduler
+internal/lang/         AXL: lexer, parser, checker, evaluator (golden parse-error tests in testdata/)
+internal/dag/          dependency inference, cycle detection, parallel scheduler
 internal/transport/    the single HTTP transport subsystem
 internal/storage/      sqlite (migrations, SQLC queries) and filesystem (YAML)
 internal/security/     credentials and central redaction
@@ -118,7 +117,7 @@ internal/observability structured logging and correlation IDs
 internal/plugins/      internal extension registry
 ui/tui/                Bubble Tea model, views, components and keys
 pkg/extensions/        public, versioned extension interfaces (when stable)
-tests/                 integration and e2e suites
+tests/                 workflow conformance table, integration and e2e suites
 docs/                  PRD, architecture, roadmap, ADRs
 ```
 

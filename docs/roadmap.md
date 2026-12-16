@@ -23,8 +23,9 @@ performance, the TUI, and extensibility are all built on top of these
 two foundations.
 
 **Version 1.1 change:** the workflow language and DAG engine is now a
-dedicated phase (Phase 2, three weeks), and it comes before collections
-and environments, because they are built on it. The plan grows from 12
+dedicated phase (Phase 2, three weeks, delivered in three sessions),
+and it comes before collections and environments, because they are
+built on it. The plan grows from 12
 to 15 weeks. The earlier variable-resolver and workflow-engine work
 items are folded into Phase 2.
 
@@ -169,152 +170,178 @@ payload received by the server.
 
 ## 6. Phase 2 --- Workflow language (AXL) and DAG engine
 
-**Timeline:** Weeks 3--5\
+**Timeline:** Weeks 3--5, delivered in three sessions\
 **Priority:** Critical (core technical feature)\
-**Feature coverage:** Feature 5 (PRD 5.1--5.4)
+**Feature coverage:** Feature 5 (PRD 5.1--5.4), plus YAML wiring of
+Features 2 and 4
 
 ### Objectives
 
--   Design, specify, and implement AXL, the one small language that
-    APIBox uses for templates, assertions, extractions, and conditions.
--   Build a DAG scheduler that runs steps in parallel, with retries,
-    failure policies, deadlines, and cycle detection.
--   Prove both with a conformance table and a race-clean parallel test
-    suite against local servers.
+-   Build AXL, one small language with its own lexer, parser (with error
+    recovery and line/column diagnostics), static checker, and
+    evaluator. It covers `{{ }}` templates, assertions, extractions, and
+    conditions.
+-   Build a DAG engine that infers dependencies from which step uses
+    which step's output, then runs independent steps in parallel with
+    retries and failure policies.
+-   Put collections, environments, chaining, and tests on top of the
+    language.
 
-### Work items
+### Success criteria
 
-#### 1. Specification and conformance harness (test-first)
+1.  A **conformance table of workflow programs** with expected results
+    passes in full.
+2.  **Golden tests for parse errors** pin the exact diagnostics: the
+    message, the line and column, and a source excerpt with a caret.
+3.  The **static check rejects unknown variables** (and unknown steps
+    and cycles) before any request is sent.
+4.  A **parallel run against local `httptest` servers passes
+    `go test -race`**.
 
--   Write the grammar and semantics reference (`docs/language.md`).
--   Define the conformance case format: ID, input, context JSON, and
-    either the expected value or the expected error (kind, line,
-    column).
--   Build the table-driven conformance runner and the generator that
-    renders the table into the docs.
--   Write the initial cases for every construct, both success and
-    error, before implementing them.
+### Session 1 --- Lexer, parser, AST, and diagnostics (week 3)
 
-#### 2. Lexer
-
--   Template mode and expression mode, switching at `{{` and `}}`.
--   Tokens for identifiers, keywords, exact number text, strings with
+-   Diagnostic type: severity, code, message, file, line, column, span,
+    and rendering with a source excerpt and caret.
+-   Lexer with template and expression modes, switching at `{{` and
+    `}}`.
+-   Tokens: identifiers, keywords, exact number text, strings with
     escapes, durations, byte sizes, operators, and delimiters.
--   Positions (file, line, column) on every token.
-
-#### 3. Parser
-
 -   Pratt parser implementing the PRD precedence table.
--   AST nodes: literal, list, identifier, member, index, call, unary,
-    binary, template.
--   Error recovery at `}}` boundaries.
--   Canonical printer for round-trip checks.
+-   AST: literal, list, identifier, member, index, call, unary, binary,
+    and template nodes.
+-   Error recovery: synchronize at `}}`, closing brackets, and field
+    boundaries, so one file reports every independent error.
+-   Canonical AST printer.
+-   YAML position mapping, so diagnostics point at the right line and
+    column in the workflow file.
+-   Detection of unquoted `{{` values, with a fix suggestion.
+-   **Golden parse-error tests** (`internal/lang/testdata/parse_errors/`,
+    regenerated only with `-update`).
+-   Lexer and parser fuzz targets: no panics, and print/re-parse
+    produces the same tree.
 
-#### 4. Checker
+**Session 1 exit:** every malformed source in the golden set produces
+exactly its recorded diagnostics, and fuzzing finds no panics.
 
--   Scope and namespace resolution (`env.`, `vars.`, `steps.<id>.`, bare
-    identifiers by precedence).
--   Built-in name and argument-count validation.
--   Boolean-result checks for conditions and assertions.
--   Ancestor-only `steps.*` references, checked against the graph.
--   Expression length and nesting-depth limits.
+### Session 2 --- Static checker, evaluator, templates, assertions, and extractions (week 4)
 
-#### 5. Evaluator and built-ins
-
--   Value model (JSON types plus duration and size) with lossless
-    numbers.
--   Strict type rules (no string/number conversion; `1 == 1.0`).
--   Short-circuit logic, RE2 `matches`, `in`, and `contains`.
--   Built-ins: `len`, `has`, `default`, `type`, `lower`, `upper`, `trim`,
-    `string`, `number`, `uuid`, `now`, `schema_valid`.
--   Per-step memoization of `uuid()` and `now()`.
+-   Scope model: bare identifiers resolve by precedence, and the
+    namespaces `env.`, `vars.`, and `steps.<id>.` select one scope.
+-   **Static checker:**
+    -   unknown variables, unknown functions, and wrong argument counts
+    -   unknown steps and unknown extracted fields
+    -   conditions and assertions that cannot produce a bool
+    -   expression length and nesting limits
+-   The checker collects `steps.<id>` references for DAG inference.
+-   Value model (JSON types, durations, sizes) with lossless numbers and
+    strict type rules.
+-   Evaluator: short-circuit logic, RE2 `matches`, `in`, `contains`,
+    paths, and built-ins (`len`, `has`, `default`, `type`, `lower`,
+    `upper`, `trim`, `string`, `number`, `uuid`, `now`, `schema_valid`).
 -   Propagation of the sensitivity flag for secret redaction.
+-   Per-step memoization of `uuid()` and `now()`.
 -   Template rendering rules.
+-   Assertions (boolean expressions) with expected/actual decomposition
+    of failed comparisons.
+-   Extractions (`name: expression`) written to `steps.<id>.<name>`.
+-   Expression-level conformance cases for every operator and built-in.
 
-#### 6. Fuzzing
+**Session 2 exit:** the static check rejects unknown variables before
+any request is sent, and the expression-level conformance cases pass.
 
--   Go fuzz targets for the lexer and parser.
--   Properties: no panics, and print/re-parse produces the same tree.
--   Seed corpus taken from the conformance table.
+### Session 3 --- DAG inference, parallel scheduler, and wiring (week 5)
 
-#### 7. DAG scheduler
-
--   Step model and the `StepRunner` interface.
--   Validation: unique IDs, unknown dependencies, Kahn's topological
-    sort, DFS cycle-path extraction, ancestor bitsets, limits.
--   Single-coordinator execution with a bounded worker pool, a ready
+-   **DAG inference:** each step depends on every step it references,
+    plus optional ordering-only `after` edges. `apibox workflow check
+    --graph` prints the inferred graph.
+-   Validation:
+    -   unique IDs
+    -   Kahn's topological sort
+    -   DFS cycle-path extraction, reporting the reference that created
+        each edge
+    -   ancestor bitsets
+    -   step and concurrency limits
+-   Single-coordinator scheduler with a bounded worker pool, a ready
     queue with declaration-order tie-breaking, and immutable ancestor
     snapshots.
 -   `when` conditions and skip propagation.
--   Failure policies: `stop` (cancel in-flight) and `continue` (skip
-    descendants).
 -   Retries: bounded attempts, exponential backoff with jitter,
     failure-class eligibility, POST and PATCH excluded unless the step
     opts in, and cancellable backoff.
+-   Failure policies: `stop` (cancel in-flight requests) and `continue`
+    (skip descendants).
 -   Workflow deadline and per-step timeouts.
 -   Observer hooks for verification.
-
-#### 8. Workflow definition and HTTP runner
-
--   Versioned workflow YAML (`version: 1`) loader with positions mapped
-    to YAML line and column.
--   Detection of unquoted `{{` values, with a fix suggestion.
--   An HTTP `StepRunner` that renders AXL templates into a request,
-    executes it through the Phase 1 engine, evaluates assertions, and
-    performs extractions.
--   `apibox workflow run <file>` and `apibox workflow check <file>`.
-
-#### 9. Concurrency verification suite
-
--   `httptest` servers with injected latency, failures, and request
-    counters.
--   Tests that prove:
+-   HTTP step runner: renders templates, executes the request through
+    the Phase 1 engine, evaluates assertions, and performs extractions.
+-   **Wiring into collections and environments:**
+    -   load collection request definitions and environment files from
+        YAML
+    -   build the AXL scope chain in precedence order
+    -   let steps reference saved requests (`ref:`)
+    -   run a collection's tests through the same engine
+-   Commands: `apibox workflow check <file>` and
+    `apibox workflow run <file> --env <name>`.
+-   **Workflow conformance table** (`tests/conformance/`): small workflow
+    programs with scripted `httptest` responses and expected results
+    (rendered requests, step statuses, extracted values, assertion
+    outcomes, or check-time diagnostics).
+-   **Concurrency suite** under `go test -race`. It proves:
     -   peak concurrency stays at or below the limit
-    -   dependency ordering is respected
+    -   inferred dependency ordering is respected
     -   retry counts are exact
     -   POST is not retried by default
     -   `stop` cancels in-flight requests
     -   `continue` skips only descendants
     -   deadlines are enforced
--   A determinism test: at least 100 runs with randomized latency must
-    produce identical results.
--   A goroutine-leak check after every run.
--   All of the above runs under `go test -race` in CI.
+    -   results are identical across at least 100 randomized-latency
+        runs
+    -   no goroutines leak
+
+**Session 3 exit:** the workflow conformance table passes, and the
+parallel run against local servers passes `go test -race`.
+
+### Deferred to later phases
+
+Documentation (language reference and guides), import/export, and
+performance statistics come later (Phases 5--7). SQLite persistence,
+history, authentication providers, and the TUI follow in Phase 3.
 
 ### Deliverables
 
--   `internal/lang`: lexer, parser, checker, evaluator, and built-ins.
--   Conformance table and generated language reference.
--   Lexer and parser fuzz targets.
--   `internal/dag`: validated, race-free parallel scheduler.
--   Workflow YAML loader, HTTP step runner, and `workflow run` and
-    `workflow check` commands.
--   Concurrency verification suite.
+-   `internal/lang`: lexer, parser, AST, diagnostics, checker,
+    evaluator, and built-ins.
+-   `internal/dag`: dependency inference, validation, and parallel
+    scheduler.
+-   HTTP step runner, plus YAML collection and environment wiring.
+-   `workflow check` and `workflow run` commands.
+-   Golden parse-error tests, workflow conformance table, fuzz targets,
+    and race-clean concurrency suite.
 
 ### Exit criteria
 
--   The conformance table passes in full, with success and error cases
-    for every construct.
--   Fuzzing finds no panics in a sustained run (at least 10 minutes in
-    CI or locally).
--   Invalid expressions, unknown dependencies, and cycles are rejected
-    before any request is sent, with a position or cycle path.
--   The concurrency suite passes under `-race`, and results are
-    identical across 100+ randomized runs.
+-   The workflow conformance table passes in full.
+-   The golden parse-error tests pass, and the parser reports multiple
+    errors per file with line and column.
+-   Unknown variables, unknown steps, and cycles are rejected before any
+    request is sent.
+-   The parallel run against local `httptest` servers passes `go test
+    -race`, with identical results across 100+ randomized runs.
 -   Retries are bounded, and non-idempotent requests are not retried by
     default.
--   An extracted value from one step is used by a dependent step.
 
 ### Demo scenario
 
-1.  Run the conformance table.
-2.  Run `workflow check` on a workflow that contains a cycle and show
-    the reported cycle path.
-3.  Run a 10-step workflow with two parallel branches against local
-    servers under the race detector. It registers a user, logs in,
-    fetches the profile using the extracted ID and token, and retries a
-    deliberately flaky GET.
-4.  Run the same workflow 100 times and show identical reports.
+1.  Run `workflow check` on a file containing three syntax errors and an
+    unknown variable, and show all four diagnostics with line, column,
+    and caret.
+2.  Run `workflow check --graph` on a workflow with no declared
+    dependencies, and show the inferred DAG (two parallel branches) and
+    a reported cycle in a second file.
+3.  Run the workflow against local servers under the race detector. It
+    registers a user, logs in, fetches the profile using the extracted
+    ID and token, and retries a deliberately flaky GET.
+4.  Run it 100 times and show identical reports.
 
 ------------------------------------------------------------------------
 
@@ -357,18 +384,17 @@ with all dynamic values evaluated by AXL.
 -   Support nested folders.
 -   Save request definitions. Their templates are AXL, checked on save.
 -   Add collection-level defaults.
--   Define portable collection YAML schema.
+-   Persist the portable collection YAML schema. YAML loading and `ref:`
+    from workflows arrive in Phase 2, Session 3.
 -   Validate imports and writes.
--   Allow workflow steps to reference saved requests (`ref:`).
 
 #### 4. Environments and variables (on AXL)
 
--   Create and select environments.
--   Build the AXL scope chain in the documented precedence order.
--   Support built-in variables.
--   Report missing variables through the AXL checker, with positions.
--   Mark secret-backed values sensitive so they are redacted
-    everywhere.
+-   Create, persist, and select environments. YAML environment loading
+    and the AXL scope chain arrive in Phase 2, Session 3.
+-   Support built-in and global variables.
+-   Resolve secret references through the credential store, and mark
+    them sensitive so they are redacted everywhere.
 
 #### 5. Authentication
 
@@ -461,7 +487,6 @@ automation environment, using the Phase 2 language and scheduler.
 
 #### 3. Workflow integration
 
--   Workflows invoke saved collection requests with environment scopes.
 -   Setup and teardown steps.
 -   Link execution IDs across history, test results, and workflow
     reports.
@@ -765,10 +790,10 @@ report.
 | Feature | P1 | P2 | P3 | P4 | P5 | P6 | P7 |
 |---------|----|----|----|----|----|----|----|
 | 1. HTTP engine and diagnostics | Core | Step runner | Refinement | Reuse | Advanced diagnostics | Hardening | Stabilization |
-| 2. Workspace and collections | --- | --- | Core | Test integration | Import/export | Hardening | Stabilization |
+| 2. Workspace and collections | --- | YAML wiring | Core | Test integration | Import/export | Hardening | Stabilization |
 | 3. Authentication | Basic transport hooks | Sensitive values | Core | Workflow reuse | Spec mapping | Security review | Stabilization |
 | 4. Automated testing | --- | AXL assertions | Test-ready models | Core | Schema integration | Performance tests | Stabilization |
-| 5. Workflow language and DAG engine | Failure classes | **Core** | Environment scopes | Integration | Interoperability | Fuzzing and hardening | Stabilization |
+| 5. Workflow language and DAG engine | Failure classes | **Core** | Persistence | Integration | Interoperability | Fuzzing and hardening | Stabilization |
 | 6. Performance testing | --- | --- | --- | --- | Design validation | Core | Stabilization |
 | 7. Specifications | --- | --- | --- | --- | Core | Hardening | Stabilization |
 | 8. TUI, observability, extensibility | Initial logs | Observer hooks | TUI foundation | Test and workflow views | Diagnostics | Plugin foundations | Completion |
@@ -830,10 +855,12 @@ Use three priority levels:
 ### P0
 
 -   HTTP request execution.
--   **AXL language: lexer, parser, checker, evaluator, conformance
-    table.**
--   **DAG scheduler: parallel execution, retries, failure policies,
-    cycle detection, race-clean verification suite.**
+-   **AXL language: lexer, parser (error recovery, line/column
+    diagnostics), static checker, evaluator, golden parse-error tests,
+    and workflow conformance table.**
+-   **DAG engine: dependency inference, parallel execution, retries,
+    failure policies, cycle detection, and race-clean verification
+    suite.**
 -   Workspace and collection management.
 -   Environments and variables.
 -   Common authentication.
@@ -872,7 +899,7 @@ interface does not mean third-party plugin execution is ready.
 | HTTP engine complexity | Transport edge cases remain unstable | Reduce feature scope; focus on common behavior |
 | AXL grows into a scripting language | Requests for loops, assignment, or user-defined functions | Grammar frozen by ADR 0011; route requests to post-v1 |
 | Language semantics drift | Behavior changes without a conformance case | Every change starts with a conformance case; the table is normative |
-| Parallel execution is nondeterministic or racy | Flaky scheduler tests; race reports | Single-coordinator design, ancestor-only data flow, 100-run determinism test |
+| Parallel execution is nondeterministic or racy | Flaky scheduler tests; race reports | Single-coordinator design, inferred dependencies (every read is an edge), 100-run determinism test |
 | Phase 2 overruns | Checker or scheduler incomplete by week 5 | Cut `matches`, arithmetic, and extended fuzzing first; keep the scheduler and race suite intact |
 | YAML quoting confuses users | `{{` values parsed as YAML maps | Loader detects it and suggests quoting; documented examples |
 | TUI consumes too much time | Core workflows only work in TUI | Prioritize CLI and shared services |
@@ -892,13 +919,15 @@ interface does not mean third-party plugin execution is ready.
     deferred.
 -   [ ] Known limitations documented.
 -   [ ] CLI command reference complete.
--   [ ] AXL language reference generated from the conformance table.
+-   [ ] AXL language reference generated from the conformance tables.
 -   [ ] TUI keyboard guide complete.
 
 ### Engineering
 
 -   [ ] Unit tests pass.
--   [ ] AXL conformance table passes in full.
+-   [ ] Workflow conformance table passes in full.
+-   [ ] Golden parse-error tests pass.
+-   [ ] Static check rejects unknown variables before any request.
 -   [ ] Lexer and parser fuzzing finds no panics.
 -   [ ] Scheduler concurrency suite passes under `-race`, with
     deterministic results across repeated runs.

@@ -16,4 +16,4 @@ Each ADR states its context, decision, alternatives, consequences and status.
 | 0009 | Bounded worker pool for performance testing | Planned |
 | 0010 | Explicit file/database synchronisation model | Planned |
 | [0011](0011-axl-expression-language.md) | Purpose-built expression language (AXL) | Accepted |
-| [0012](0012-dag-scheduler.md) | Single-coordinator DAG scheduler with ancestor-only data flow | Accepted |
+| [0012](0012-dag-scheduler.md) | Inferred-dependency DAG with a single-coordinator scheduler | Accepted |

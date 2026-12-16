@@ -163,9 +163,12 @@ The release is successful when:
     machine-readable report.
 -   A workflow can extract a value from one response and safely use it
     in a later request.
--   The expression language passes its published conformance table.
--   Parallel workflow runs pass under the Go race detector against
-    local test servers and produce identical results across repeated
+-   A conformance table of workflow programs with expected results
+    passes, and golden tests pin the exact parse-error diagnostics.
+-   The static check rejects unknown variables before any request is
+    sent.
+-   A parallel workflow run against local test servers passes under the
+    Go race detector and produces identical results across repeated
     runs with randomized server latency.
 -   OpenAPI and supported Postman collections can be imported with
     validation and clear warnings.
@@ -473,9 +476,9 @@ built and tested as a standalone component:
 
 1.  **The APIBox expression language (AXL):** a small language with a
     lexer, parser, checker, and evaluator written for APIBox.
-2.  **The DAG scheduler:** the engine that executes workflow steps, in
-    parallel where the dependency graph allows, with retries, failure
-    policies, and cycle detection.
+2.  **The DAG engine:** infers a dependency graph from which step uses
+    which step's output, then runs independent steps in parallel, with
+    retries, failure policies, and cycle detection.
 
 Collections, environments, request chaining, and automated tests are
 built on top of both.
@@ -557,12 +560,15 @@ functions and wrong argument counts are check-time errors.
 **Errors, determinism, and limits**
 
 -   Every lexer, parser, checker, and evaluation error reports the
-    source file, line, and column.
+    source file, line, and column, with a source excerpt and caret.
+-   The parser recovers from syntax errors, so one check reports every
+    independent error in a file, not only the first.
 -   Checking happens before any request is sent. It rejects syntax
-    errors, unknown functions, wrong argument counts, references to
-    unknown steps, references to steps that are not ancestors of the
-    current step, and conditions or assertions that cannot produce a
-    bool.
+    errors, unknown variables (names not defined in any scope of the
+    selected environment, collection, or invocation), unknown
+    functions, wrong argument counts, references to unknown steps or to
+    fields a step does not extract, and conditions or assertions that
+    cannot produce a bool.
 -   `uuid()` and `now()` are evaluated once per step and return the same
     value for every use within that step.
 -   Expression length and nesting depth are bounded. The default
@@ -603,7 +609,6 @@ steps:
       token: body.access_token
 
   - id: fetch
-    depends_on: [register, login]
     when: steps.login.status == 200
     request:
       method: GET
@@ -619,17 +624,30 @@ steps:
       - body.id == steps.register.user_id
 ```
 
-In this example, `register` and `login` have no dependencies and run in
-parallel. `fetch` waits for both.
+No dependencies are declared. `fetch` uses `steps.register.user_id` and
+`steps.login.token`, so APIBox infers that it depends on `register` and
+`login`. Those two use no step outputs, so they run in parallel.
 
-#### 5.3 DAG scheduler requirements
+#### 5.3 DAG inference and scheduler requirements
+
+**Dependency inference**
+
+-   The checker collects every `steps.<id>` reference in a step's
+    request templates, assertions, extractions, `when` condition, and
+    retry settings. Each referenced step becomes a dependency.
+-   An optional `after: [<id>, ...]` adds an ordering-only edge for steps
+    that have side effects but share no data, such as a cleanup step.
+-   `apibox workflow check --graph` prints the inferred graph.
 
 **Validation before execution**
 
 -   Step IDs are unique.
--   Every `depends_on` entry names an existing step.
--   The graph has no cycles. A cycle is reported as its full path, for
-    example `a → b → c → a`.
+-   Every `steps.<id>` reference and `after` entry names an existing
+    step. Every referenced field is one the step extracts, or a built-in
+    field such as `status`.
+-   The inferred graph has no cycles. A cycle is reported as its full
+    path, with the location of the reference that creates each edge,
+    for example `a → b → c → a`.
 -   Every expression passes the AXL checker against the graph.
 -   Step count and concurrency are within configured limits. The
     defaults are 500 steps and a concurrency cap of 64.
@@ -648,7 +666,8 @@ parallel. `fetch` waits for both.
 -   A step writes only to its own namespace, `steps.<id>.*`.
 -   A step reads an immutable snapshot that contains only the outputs of
     its ancestors.
--   Referencing a step that is not an ancestor is a validation error.
+-   Every reference creates an edge, so a step can only read outputs
+    from steps that are guaranteed to finish before it starts.
 
 Together these rules make results independent of scheduling order. A
 parallel run produces the same values as a sequential one.
@@ -679,18 +698,29 @@ parallel run produces the same values as a sequential one.
 
 #### 5.4 Conformance and verification
 
-**Conformance table**
+**Workflow conformance table**
 
--   The language is specified by a table of cases in
-    `internal/lang/testdata/conformance/`.
--   Each case has an ID, an input (an expression or template), a context
-    (JSON), and either the expected value or the expected error (kind,
-    line, and column).
+-   The language and engine are specified by a table of workflow
+    programs in `tests/conformance/`.
+-   Each case is a small workflow program with scripted responses from
+    local test servers, and its expected result. The expected result is
+    one of: the rendered requests, step statuses, extracted values, and
+    assertion outcomes; or the exact check-time diagnostics.
+-   Expression-level cases in `internal/lang/testdata/expressions/` (one
+    expression, a context, and the expected value or error) cover every
+    operator and built-in.
 -   A single table-driven Go test runs every case.
--   The same table is rendered into the language reference
-    documentation, so the specification and the tests cannot drift
-    apart.
+-   The tables are later rendered into the language reference, so the
+    specification and the tests cannot drift apart.
 -   Every language construct has both passing and error cases.
+
+**Golden parse-error tests**
+
+-   `internal/lang/testdata/parse_errors/` holds malformed sources. Each
+    has a `.golden` file with the exact diagnostics: message, line,
+    column, and a source excerpt with a caret.
+-   Golden files are regenerated only with an explicit `-update` flag,
+    and the diffs are reviewed.
 
 **Fuzzing**
 
@@ -704,7 +734,7 @@ Scheduler tests run against local `httptest` servers with injected
 latency and failures, under `go test -race`. They prove that:
 
 -   peak concurrency never exceeds the configured limit
--   no step starts before its dependencies finish
+-   no step starts before its inferred dependencies finish
 -   retry counts are exact
 -   non-idempotent requests are not retried by default
 -   `stop` cancels in-flight requests
@@ -715,12 +745,14 @@ latency and failures, under `go test -race`. They prove that:
 
 **Acceptance criteria**
 
--   Every documented language construct has passing conformance cases,
-    for both success and errors.
--   Invalid expressions, unknown dependencies, and cycles are rejected
-    before any request is sent, with a line and column or the cycle
-    path.
--   Parallel workflow tests pass under `go test -race`.
+-   The conformance table of workflow programs passes in full, with
+    success and error cases for every documented construct.
+-   Golden parse-error tests pass, and the parser reports multiple
+    errors per file with line and column.
+-   The static check rejects unknown variables, unknown steps, and
+    cycles before any request is sent.
+-   A parallel workflow run against local `httptest` servers passes
+    `go test -race`.
 -   Workflow results and reports are identical across repeated runs
     with randomized latency.
 -   Retries are bounded, and non-idempotent requests are not retried by
@@ -1113,10 +1145,11 @@ Cover complete user journeys:
 
 ### Language conformance tests
 
-The AXL conformance table (Feature 5.4) is the normative specification
-of the language. It covers every construct with both success and error
-cases, and it runs on every CI build. The lexer and parser are also
-fuzzed.
+The workflow conformance table (Feature 5.4) is the normative
+specification of the language and engine. It covers every construct
+with both success and error cases, and it runs on every CI build.
+Golden tests pin the exact parse-error diagnostics. The lexer and
+parser are also fuzzed.
 
 ### Concurrency tests
 
@@ -1137,7 +1170,7 @@ latency (Feature 5.4).
 -   Cross-platform build checks.
 -   Dependency vulnerability review.
 -   Secret-redaction tests.
--   AXL conformance table passes in full.
+-   Workflow conformance table and golden parse-error tests pass.
 -   Scheduler concurrency suite passes under the race detector.
 -   Documentation checks for public commands.
 
@@ -1157,8 +1190,8 @@ APIBox v1.0 is ready when:
 -   Authentication secrets are protected and redacted.
 -   Automated assertions and reports work.
 -   Request chaining and workflow failure policies work.
--   The AXL conformance table passes, and the language reference is
-    generated from it.
+-   The workflow conformance table and golden parse-error tests pass,
+    and the language reference is generated from the tables.
 -   Parallel workflow runs are race-free and deterministic under the
     concurrency test suite.
 -   OpenAPI and supported Postman imports validate and report
